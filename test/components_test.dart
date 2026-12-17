@@ -1,3 +1,5 @@
+import 'dart:ui' show SemanticsAction;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -34,6 +36,39 @@ void main() {
       await tester.pumpAndSettle();
       expect(tapped, isTrue);
     });
+
+    for (final isOutlined in [false, true]) {
+      final variant = isOutlined ? 'outlined' : 'filled';
+      testWidgets('VeilButton exposes a labeled tap action ($variant)', (
+        WidgetTester tester,
+      ) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: VeilButton(
+                isDark: true,
+                label: 'Continue',
+                icon: Icons.arrow_forward,
+                gradient: VeilBrand.primaryGradient,
+                isOutlined: isOutlined,
+                onTap: () {},
+              ),
+            ),
+          ),
+        );
+
+        final label = find.bySemanticsLabel('CONTINUE');
+        expect(label, findsOneWidget);
+        expect(
+          tester
+              .getSemantics(label)
+              .getSemanticsData()
+              .hasAction(SemanticsAction.tap),
+          isTrue,
+        );
+        await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
+      });
+    }
 
     testWidgets('VeilBadge renders telemetry label and icon', (
       WidgetTester tester,
@@ -153,6 +188,16 @@ void main() {
 
       expect(find.text('Network connection failed'), findsOneWidget);
       expect(find.text('RETRY'), findsOneWidget);
+      final retryLabel = find.bySemanticsLabel('RETRY');
+      expect(retryLabel, findsOneWidget);
+      expect(
+        tester
+            .getSemantics(retryLabel)
+            .getSemanticsData()
+            .hasAction(SemanticsAction.tap),
+        isTrue,
+      );
+      await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
 
       await tester.tap(find.text('RETRY'));
       await tester.pump();
