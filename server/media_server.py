@@ -50,6 +50,7 @@ def upload():
 
     ext = raw_filename.rsplit('.', 1)[-1].lower() if '.' in raw_filename else 'enc'
     name = f"{int(time.time()*1000)}_{uuid.uuid4().hex[:8]}.{ext}"
+    os.makedirs(UPLOAD_FOLDER, exist_ok=True)
     safe_path = os.path.join(UPLOAD_FOLDER, name)
 
     # Prevent path traversal
@@ -68,8 +69,9 @@ def download(filename):
     if not clean_name:
         return jsonify({'error': 'Invalid filename'}), 400
 
-    fp = os.path.join(UPLOAD_FOLDER, clean_name)
-    if not os.path.commonpath([UPLOAD_FOLDER, fp]) == UPLOAD_FOLDER:
+    upload_root = os.path.realpath(UPLOAD_FOLDER)
+    fp = os.path.realpath(os.path.join(upload_root, clean_name))
+    if not os.path.commonpath([upload_root, fp]) == upload_root:
         return jsonify({'error': 'Access denied'}), 403
 
     if not os.path.exists(fp):

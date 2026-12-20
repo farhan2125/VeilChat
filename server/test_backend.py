@@ -146,5 +146,153 @@ class BackendUnitTests(unittest.TestCase):
             self.assertIn(f"concurrent_user_{i}", users)
 
 
+    def test_media_upload_missing_file_part_rejected(self):
+        with media_srv.app.test_client() as client:
+            res = client.post('/upload', data={}, content_type='multipart/form-data')
+            self.assertEqual(res.status_code, 400)
+            self.assertEqual(res.get_json().get('error'), 'No file uploaded')
+
+    def test_media_upload_empty_filename_rejected(self):
+        with media_srv.app.test_client() as client:
+            data = {'file': (io.BytesIO(b'encrypted-bytes'), '')}
+            res = client.post('/upload', data=data, content_type='multipart/form-data')
+            self.assertEqual(res.status_code, 400)
+            self.assertEqual(res.get_json().get('error'), 'No filename provided')
+
+    def test_media_upload_disallowed_extension_case_variations_rejected(self):
+        filenames = (
+            'payload.EXE',
+            'payload.Py',
+            'payload.SH',
+            'payload.enc.exe',
+            'payload.tar.gz',
+        )
+        with media_srv.app.test_client() as client:
+            for filename in filenames:
+                with self.subTest(filename=filename):
+                    data = {'file': (io.BytesIO(b'not-media'), filename)}
+                    res = client.post(
+                        '/upload', data=data, content_type='multipart/form-data'
+                    )
+                    self.assertEqual(res.status_code, 400)
+                    self.assertIn('not permitted', res.get_json().get('error', ''))
+        upload_folder = media_srv.UPLOAD_FOLDER
+        stored = os.listdir(upload_folder) if os.path.isdir(upload_folder) else []
+        self.assertEqual(stored, [])
+
+    def test_media_upload_allowed_extension_case_insensitive(self):
+        payload = b'encrypted-photo-bytes'
+        with media_srv.app.test_client() as client:
+            data = {'file': (io.BytesIO(payload), 'photo.ENC')}
+            res = client.post('/upload', data=data, content_type='multipart/form-data')
+            self.assertEqual(res.status_code, 200)
+            filename = res.get_json()['filename']
+            self.assertTrue(filename.endswith('.enc'))
+            dl_res = client.get(f'/download/{filename}')
+            self.assertEqual(dl_res.status_code, 200)
+            self.assertEqual(dl_res.data, payload)
+            dl_res.close()
+
+    def test_media_upload_traversal_filename_stays_in_upload_folder(self):
+        payload = b'encrypted-bytes'
+        with media_srv.app.test_client() as client:
+            data = {'file': (io.BytesIO(payload), '../../evil.enc')}
+            res = client.post('/upload', data=data, content_type='multipart/form-data')
+            self.assertEqual(res.status_code, 200)
+            filename = res.get_json()['filename']
+        self.assertTrue(filename.endswith('.enc'))
+        self.assertEqual(filename, os.path.basename(filename))
+        self.assertNotIn('/', filename)
+        self.assertNotIn('\\', filename)
+        self.assertTrue(os.path.isfile(os.path.join(media_srv.UPLOAD_FOLDER, filename)))
+        self.assertFalse(os.path.exists(os.path.join(self.test_dir, 'evil.enc')))
+
+    def test_media_download_nonexistent_file_returns_404_json(self):
+        with media_srv.app.test_client() as client:
+            res = client.get('/download/does-not-exist.enc')
+            self.assertEqual(res.status_code, 404)
+            self.assertEqual(res.get_json().get('error'), 'File not found')
+
+    def test_media_download_encoded_traversal_variants_blocked(self):
+        paths = (
+            '/download/..%2F..%2Fetc%2Fpasswd',
+            '/download/%2e%2e%2f%2e%2e%2fetc%2fpasswd',
+            '/download/..%5C..%5Cetc%5Cpasswd',
+            '/download/%2e%2e%5csecret.enc',
+            '/download/%2Fetc%2Fpasswd',
+        )
+        with media_srv.app.test_client() as client:
+            for path in paths:
+                with self.subTest(path=path):
+                    res = client.get(path)
+                    self.assertIn(res.status_code, (400, 404))
+                    self.assertNotIn(b'root:', res.data)
+
+    def test_media_download_symlink_escape_blocked(self):
+        secret_path = os.path.join(self.test_dir, 'secret.enc')
+        with open(secret_path, 'wb') as secret_file:
+            secret_file.write(b'top-secret-bytes')
+        os.makedirs(media_srv.UPLOAD_FOLDER, exist_ok=True)
+        link_path = os.path.join(media_srv.UPLOAD_FOLDER, 'link.enc')
+        try:
+            os.symlink(secret_path, link_path)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks are not available in this environment')
+        with media_srv.app.test_client() as client:
+            res = client.get('/download/link.enc')
+            self.assertEqual(res.status_code, 403)
+            self.assertEqual(res.get_json().get('error'), 'Access denied')
+            self.assertNotIn(b'top-secret-bytes', res.data)
+
+    def test_media_download_directory_returns_404(self):
+        os.makedirs(os.path.join(media_srv.UPLOAD_FOLDER, 'folder.enc'))
+        with media_srv.app.test_client() as client:
+            res = client.get('/download/folder.enc')
+            self.assertEqual(res.status_code, 404)
+
+    def test_media_upload_oversized_file_returns_413_json(self):
+        original_limit = media_srv.app.config.get('MAX_CONTENT_LENGTH')
+        media_srv.app.config['MAX_CONTENT_LENGTH'] = 1024
+        try:
+            with media_srv.app.test_client() as client:
+                data = {'file': (io.BytesIO(b'x' * 4096), 'large.enc')}
+                res = client.post(
+                    '/upload', data=data, content_type='multipart/form-data'
+                )
+                self.assertEqual(res.status_code, 413)
+                self.assertIn('too large', res.get_json().get('error', ''))
+        finally:
+            media_srv.app.config['MAX_CONTENT_LENGTH'] = original_limit
+        upload_folder = media_srv.UPLOAD_FOLDER
+        stored = os.listdir(upload_folder) if os.path.isdir(upload_folder) else []
+        self.assertEqual(stored, [])
+
+    def test_media_upload_creates_missing_upload_folder(self):
+        nested_folder = os.path.join(self.test_dir, 'nested', 'media', 'uploads')
+        media_srv.UPLOAD_FOLDER = nested_folder
+        self.assertFalse(os.path.exists(nested_folder))
+        payload = b'encrypted-bytes'
+        with media_srv.app.test_client() as client:
+            data = {'file': (io.BytesIO(payload), 'note.enc')}
+            res = client.post('/upload', data=data, content_type='multipart/form-data')
+            self.assertEqual(res.status_code, 200)
+            filename = res.get_json()['filename']
+            self.assertTrue(os.path.isdir(nested_folder))
+            self.assertTrue(os.path.isfile(os.path.join(nested_folder, filename)))
+            dl_res = client.get(f'/download/{filename}')
+            self.assertEqual(dl_res.status_code, 200)
+            self.assertEqual(dl_res.data, payload)
+            dl_res.close()
+
+    def test_media_upload_extensionless_file_defaults_to_enc(self):
+        payload = b'encrypted-bytes'
+        with media_srv.app.test_client() as client:
+            data = {'file': (io.BytesIO(payload), 'attachment')}
+            res = client.post('/upload', data=data, content_type='multipart/form-data')
+            self.assertEqual(res.status_code, 200)
+            self.assertTrue(res.get_json()['filename'].endswith('.enc'))
+            self.assertEqual(res.get_json()['size'], len(payload))
+
+
 if __name__ == '__main__':
     unittest.main()
